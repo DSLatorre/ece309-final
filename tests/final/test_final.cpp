@@ -200,7 +200,7 @@ TEST(index_ranking_and_ties) {
 // Your tests (at least 12 more). Spec §8 lists what they must cover.
 // =========================================================================
 
-// empty heap throws on top/pop, greater flips order, top_k handles 0 and big k
+// test 1: empty heap throws on top and pop, custom comparator flips order, top_k edge sizes
 TEST(heap_empty_and_custom_comparator) {
     MinHeap<int> h;
     CHECK_EQ(h.size(), std::size_t{0});
@@ -237,7 +237,7 @@ TEST(heap_empty_and_custom_comparator) {
     CHECK_EQ(top_k(std::vector<int>{3, 1, 2}, 10), (std::vector<int>{3, 2, 1}));
 }
 
-// random pop sequence matches std::sort, and top_k matches full sort on 100k items
+// test 2: random pops match sorted order and top_k matches full sort on 100k items
 TEST(heap_randomized_and_topk_benchmark) {
     std::mt19937 rng(42);
     std::uniform_int_distribution<int> dist(-5000, 5000);
@@ -279,7 +279,7 @@ TEST(heap_randomized_and_topk_benchmark) {
     std::cout << "heap top_k=" << tk_ms << " ms, sort=" << sort_ms << " ms\n";
 }
 
-// cap 0 stores nothing and never evicts; cap 1 updates same key and evicts on new key
+// test 3: capacity 0 drops inserts and capacity 1 updates or evicts properly
 TEST(lru_capacity_zero_and_one) {
     LruCache<std::string, int> c0(0);
     c0.put("a", 1);
@@ -301,7 +301,7 @@ TEST(lru_capacity_zero_and_one) {
     CHECK_EQ(*p1, 10);
     CHECK_EQ(c1.stats().hits, std::size_t{1});
 
-    c1.put("first", 20);   // overwrite in place without evicting
+    c1.put("first", 20);
     CHECK_EQ(c1.size(), std::size_t{1});
     const int* p2 = c1.get("first");
     REQUIRE(p2 != nullptr);
@@ -309,7 +309,7 @@ TEST(lru_capacity_zero_and_one) {
     CHECK_EQ(c1.stats().hits, std::size_t{2});
     CHECK_EQ(c1.stats().evictions, std::size_t{0});
 
-    c1.put("second", 30);   // new key evicts "first"
+    c1.put("second", 30);
     CHECK_EQ(c1.size(), std::size_t{1});
     CHECK(!c1.contains("first"));
     CHECK(c1.contains("second"));
@@ -319,7 +319,7 @@ TEST(lru_capacity_zero_and_one) {
     CHECK_EQ(c1.stats().evictions, std::size_t{1});
 }
 
-// erase works on head, middle, and tail; clear() empties cache but keeps stats
+// test 4: erase handles head, middle, and tail while clear keeps stats
 TEST(lru_erase_and_clear) {
     LruCache<std::string, int> c(4);
     c.put("k1", 1);
@@ -328,17 +328,17 @@ TEST(lru_erase_and_clear) {
     c.put("k4", 4);
     CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{"k4", "k3", "k2", "k1"}));
 
-    CHECK(c.erase("k4"));   // head
+    CHECK(c.erase("k4"));
     CHECK(!c.contains("k4"));
     CHECK_EQ(c.size(), std::size_t{3});
     CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{"k3", "k2", "k1"}));
 
-    CHECK(c.erase("k2"));   // middle
+    CHECK(c.erase("k2"));
     CHECK(!c.contains("k2"));
     CHECK_EQ(c.size(), std::size_t{2});
     CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{"k3", "k1"}));
 
-    CHECK(c.erase("k1"));   // tail
+    CHECK(c.erase("k1"));
     CHECK(!c.contains("k1"));
     CHECK_EQ(c.size(), std::size_t{1});
     CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{"k3"}));
@@ -368,40 +368,51 @@ TEST(lru_erase_and_clear) {
     CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{"after_clear"}));
 }
 
-// duplicate IDs return false, leaf and single child deletes work, in-order stays sorted
+// test 5: root deletion, leaf/one-child deletes, and duplicates
 TEST(bst_delete_leaf_one_child_and_duplicates) {
     MemoryIndex t;
-    REQUIRE(t.insert(MemoryRecord{50, "r50"}));
-    REQUIRE(t.insert(MemoryRecord{30, "r30"}));
-    REQUIRE(t.insert(MemoryRecord{70, "r70"}));
-    REQUIRE(t.insert(MemoryRecord{20, "r20"}));
-    REQUIRE(t.insert(MemoryRecord{80, "r80"}));
-    REQUIRE(t.insert(MemoryRecord{90, "r90"}));
-    CHECK_EQ(t.size(), std::size_t{6});
+    for (std::uint64_t id : {50, 30, 70, 20, 40, 60, 80, 10}) {
+        REQUIRE(t.insert(MemoryRecord{id, "r" + std::to_string(id)}));
+    }
+    CHECK_EQ(t.size(), std::size_t{8});
+    CHECK_EQ(t.height(), std::size_t{4});
 
-    CHECK(!t.insert(MemoryRecord{50, "dup"}));   // keep original record
-    CHECK_EQ(t.size(), std::size_t{6});
+    // Duplicate insert is rejected and leaves size/record unchanged.
+    CHECK(!t.insert(MemoryRecord{50, "dup"}));
+    CHECK_EQ(t.size(), std::size_t{8});
     REQUIRE(t.find(50) != nullptr);
     CHECK_EQ(t.find(50)->text, std::string("r50"));
 
-    CHECK(t.remove(20));   // leaf
-    CHECK(t.find(20) == nullptr);
-    CHECK_EQ(t.size(), std::size_t{5});
+    // Delete root (50) and verify sorted order, size, and missing key.
+    CHECK(t.remove(50));
+    CHECK(t.find(50) == nullptr);
+    CHECK_EQ(t.size(), std::size_t{7});
+    {
+        std::vector<std::uint64_t> ids;
+        t.for_each_in_order([&](const MemoryRecord& r) { ids.push_back(r.id); });
+        CHECK_EQ(ids, (std::vector<std::uint64_t>{10, 20, 30, 40, 60, 70, 80}));
+    }
 
-    CHECK(t.remove(80));   // one child (90)
-    CHECK(t.find(80) == nullptr);
-    REQUIRE(t.find(90) != nullptr);
-    CHECK_EQ(t.size(), std::size_t{4});
-
+    // Delete a leaf (10) and a missing key (999).
+    CHECK(t.remove(10));
+    CHECK(t.find(10) == nullptr);
+    CHECK_EQ(t.size(), std::size_t{6});
     CHECK(!t.remove(999));
-    CHECK_EQ(t.size(), std::size_t{4});
+    CHECK_EQ(t.size(), std::size_t{6});
+
+    // Delete a single-child node (70) while keeping leaf 80 in the tree.
+    CHECK(t.remove(70));
+    CHECK(t.find(70) == nullptr);
+    REQUIRE(t.find(80) != nullptr);
+    CHECK_EQ(t.find(80)->text, std::string("r80"));
+    CHECK_EQ(t.size(), std::size_t{5});
 
     std::vector<std::uint64_t> ids;
     t.for_each_in_order([&](const MemoryRecord& r) { ids.push_back(r.id); });
-    CHECK_EQ(ids, (std::vector<std::uint64_t>{30, 50, 70, 90}));
+    CHECK_EQ(ids, (std::vector<std::uint64_t>{20, 30, 40, 60, 80}));
 }
 
-// sequential insert gives height 1000; shuffled insert gives lower height and faster lookups
+// test 6: sequential insert hits height 1000 while shuffled insert stays shorter
 TEST(bst_height_and_lookup_benchmark) {
     constexpr std::size_t n = 1000;
     MemoryIndex seq;
@@ -439,14 +450,14 @@ TEST(bst_height_and_lookup_benchmark) {
               << " rand_h=" << rand_h << " (" << rand_ms << " ms)\n";
 }
 
-// protected items (system, pinned, keep_recent) stay in order and set over_budget when needed
+// test 7: protected items stay in order and over_budget triggers under budget
 TEST(ctx_protected_items_and_over_budget) {
     std::vector<ContextItem> items{
-        {Role::System, 15, false},     // 0: protected system
-        {Role::User, 10, false},       // 1: droppable
-        {Role::Tool, 20, true},        // 2: protected pinned
-        {Role::Assistant, 12, false},  // 3: recent (keep_recent = 2)
-        {Role::User, 18, false}};      // 4: recent (keep_recent = 2)
+        {Role::System, 15, false},
+        {Role::User, 10, false},
+        {Role::Tool, 20, true},
+        {Role::Assistant, 12, false},
+        {Role::User, 18, false}};
 
     ContextPlan ok_plan = select_context(items, 70, 2);
     CHECK_EQ(ok_plan.keep, (std::vector<std::size_t>{0, 2, 3, 4}));
@@ -459,7 +470,7 @@ TEST(ctx_protected_items_and_over_budget) {
     CHECK_EQ(over_plan.total_tokens, std::size_t{65});
 }
 
-// allowlist, forbidden arg patterns, empty pattern entries, and ConfirmPolicy Ask/Allow
+// test 8: allowlist, argument patterns, empty entries, and ConfirmPolicy checks
 TEST(pol_allowlist_pattern_and_confirm) {
     AllowlistPolicy allow({"ls", "git"});
     CommandRequest ok_req;
@@ -497,7 +508,7 @@ TEST(pol_allowlist_pattern_and_confirm) {
     CHECK(confirm.evaluate(ok_req).kind == Decision::Kind::Allow);
 }
 
-// empty chain denies, null add fails, nested chains pass Ask/Deny, 0 rate limit denies
+// test 9: empty chain denies, null add fails, nested chains pass Ask or Deny, zero rate denies
 TEST(pol_nested_chain_and_zero_rate_limit) {
     CommandRequest req;
     req.program = "git";
@@ -540,7 +551,7 @@ TEST(pol_nested_chain_and_zero_rate_limit) {
     CHECK_EQ(zero.tracked(), std::size_t{0});
 }
 
-// checks unknown root, missing dep, self loop, and 3 node cycle error strings
+// test 10: missing root, missing dep, self loop, and three node cycle error text
 TEST(graph_missing_self_loop_and_three_node_cycle) {
     {
         DepGraph g;
@@ -584,19 +595,19 @@ TEST(graph_missing_self_loop_and_three_node_cycle) {
     }
 }
 
-// BFS dependents checks level order, alphabetical ties, cycles, and missing start skill
+// test 11: BFS dependents order, tie breaks, cycles, and unregistered start nodes
 TEST(graph_dependents_bfs_order) {
     DepGraph g;
     for (const char* n : {"a", "b", "c", "d", "e", "f"}) REQUIRE(g.add_node(n));
 
-    REQUIRE(g.add_edge("e", "d"));   // dist 1 from d
-    REQUIRE(g.add_edge("b", "d"));   // dist 1 from d
+    REQUIRE(g.add_edge("e", "d"));
+    REQUIRE(g.add_edge("b", "d"));
 
-    REQUIRE(g.add_edge("c", "b"));   // dist 2 from d
-    REQUIRE(g.add_edge("a", "e"));   // dist 2 from d
+    REQUIRE(g.add_edge("c", "b"));
+    REQUIRE(g.add_edge("a", "e"));
     REQUIRE(g.add_edge("a", "b"));
 
-    REQUIRE(g.add_edge("f", "c"));   // dist 3 from d, plus cycle b -> f -> c -> b
+    REQUIRE(g.add_edge("f", "c"));
     REQUIRE(g.add_edge("b", "f"));
 
     const std::vector<std::string> deps = g.dependents("d");
@@ -613,7 +624,7 @@ TEST(graph_dependents_bfs_order) {
              (std::vector<std::string>{"mid", "top"}));
 }
 
-// postings deduplicate per doc, ties break by smaller id, and search matches linear_search
+// test 12: deduplicated postings, tie breaks by id, and search matches linear_search
 TEST(index_postings_ranking_and_benchmark) {
     SkillIndex ix;
     ix.add(2, "alpha beta alpha gamma");
