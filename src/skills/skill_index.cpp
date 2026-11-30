@@ -4,41 +4,76 @@
 #include "util/min_heap.h"
 #include "util/text.h"
 
+#include <unordered_map>
+#include <vector>
+
 void SkillIndex::add(std::size_t doc_id, std::string_view text) {
-    // TODO
-    // Clue: use unique_tokens(text), not tokenize(text): a word that appears
-    // twice in one document must post its doc_id only once.
-    (void)doc_id;
-    (void)text;
+    // Use unique_tokens so repeated words in one document only record doc_id once.
+    for (const std::string& token : unique_tokens(text)) {
+        postings_[token].push_back(doc_id);
+    }
 }
 
 const std::vector<std::size_t>* SkillIndex::postings(std::string_view word) const {
-    // TODO
-    // Clue: the map's keys are std::string, so find(word) with a
-    // string_view does not compile in C++17: use find(std::string(word)).
-    // Return the address of the vector inside the map (&it->second).
-    (void)word;
-    return nullptr;
+    // Convert string_view to std::string for C++17 lookup without inserting a new key.
+    const auto it = postings_.find(std::string(word));
+    if (it == postings_.end()) {
+        return nullptr;
+    }
+    return &it->second;
 }
 
 std::size_t SkillIndex::word_count() const noexcept {
-    // TODO
-    return 0;
+    // Each key in postings_ is one distinct indexed word.
+    return postings_.size();
 }
 
 std::vector<std::size_t> SkillIndex::search(std::string_view query, std::size_t k) const {
-    // TODO: score documents using only the posting lists of the query's
-    // words, then rank with top_k().
-    // Clues:
-    //  * Count with  std::unordered_map<std::size_t, std::size_t> score;
-    //    walking the posting list of each word of unique_tokens(query)
-    //    (a repeated query word counts once).
-    //  * Put (score, doc_id) pairs in a vector and call top_k with a
-    //    comparator meaning "a is WORSE than b": lower score is worse; with
-    //    equal scores the LARGER doc_id is worse.
-    //  * Don't copy the lambda in skill_index_linear.cpp: that one is a
-    //    std::sort order ("a comes first"), the opposite direction.
-    (void)query;
-    (void)k;
-    return {};
+    if (k == 0) {
+        return {};
+    }
+
+    // Count matching unique query words per document using posting lists.
+    std::unordered_map<std::size_t, std::size_t> scores;
+    for (const std::string& token : unique_tokens(query)) {
+        const auto it = postings_.find(token);
+        if (it == postings_.end()) {
+            continue;
+        }
+        for (std::size_t doc_id : it->second) {
+            ++scores[doc_id];
+        }
+    }
+
+    if (scores.empty()) {
+        return {};
+    }
+
+    struct DocScore {
+        std::size_t score;
+        std::size_t doc_id;
+    };
+
+    std::vector<DocScore> candidates;
+    candidates.reserve(scores.size());
+    for (const auto& entry : scores) {
+        candidates.push_back(DocScore{entry.second, entry.first});
+    }
+
+    // Lower score or larger doc_id is worse so top_k keeps higher scores and smaller doc_ids.
+    auto worse = [](const DocScore& a, const DocScore& b) {
+        if (a.score != b.score) {
+            return a.score < b.score;
+        }
+        return a.doc_id > b.doc_id;
+    };
+
+    const std::vector<DocScore> ranked = top_k(candidates, k, worse);
+
+    std::vector<std::size_t> result;
+    result.reserve(ranked.size());
+    for (const DocScore& item : ranked) {
+        result.push_back(item.doc_id);
+    }
+    return result;
 }

@@ -6,6 +6,7 @@
 #include <utility>
 
 bool PolicyChain::add(std::unique_ptr<Policy> child) {
+    // Reject null pointers and move valid unique_ptr ownership into the chain.
     if (!child) {
         return false;
     }
@@ -16,12 +17,15 @@ bool PolicyChain::add(std::unique_ptr<Policy> child) {
 std::size_t PolicyChain::size() const noexcept { return children_.size(); }
 
 Decision PolicyChain::evaluate(const CommandRequest& req) {
+    // An empty chain has no policies to approve the request, so deny it immediately.
     if (children_.empty()) {
         return Decision::deny("policy chain is empty", name());
     }
 
     std::optional<Decision> first_ask;
 
+    // Return Deny right away if any policy denies, but keep scanning after Ask
+    // in case a later policy returns Deny.
     for (const auto& child : children_) {
         Decision d = child->evaluate(req);
         if (d.kind == Decision::Kind::Deny) {

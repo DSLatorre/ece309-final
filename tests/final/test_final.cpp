@@ -38,8 +38,15 @@
 #include "util/lru_cache.h"
 #include "util/min_heap.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <functional>
+#include <iostream>
 #include <memory>
+#include <numeric>
+#include <random>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -192,5 +199,485 @@ TEST(index_ranking_and_ties) {
 // =========================================================================
 // Your tests (at least 12 more). Spec §8 lists what they must cover.
 // =========================================================================
+
+// empty heap throws on top/pop, greater flips order, top_k handles 0 and big k
+TEST(heap_empty_and_custom_comparator) {
+    MinHeap<int> h;
+    CHECK_EQ(h.size(), std::size_t{0});
+    CHECK(h.empty());
+
+    bool threw_top = false;
+    try {
+        (void)h.top();
+    } catch (const std::out_of_range&) {
+        threw_top = true;
+    }
+    CHECK(threw_top);
+
+    bool threw_pop = false;
+    try {
+        (void)h.pop();
+    } catch (const std::out_of_range&) {
+        threw_pop = true;
+    }
+    CHECK(threw_pop);
+
+    MinHeap<int, std::greater<int>> big_first;
+    for (int x : {4, 15, 1, 9, 15}) big_first.push(x);
+    CHECK_EQ(big_first.size(), std::size_t{5});
+    CHECK(!big_first.empty());
+    CHECK_EQ(big_first.top(), 15);
+
+    std::vector<int> out;
+    while (!big_first.empty()) out.push_back(big_first.pop());
+    CHECK_EQ(out, (std::vector<int>{15, 15, 9, 4, 1}));
+    CHECK(big_first.empty());
+
+    CHECK_EQ(top_k(std::vector<int>{3, 1, 2}, 0), (std::vector<int>{}));
+    CHECK_EQ(top_k(std::vector<int>{3, 1, 2}, 10), (std::vector<int>{3, 2, 1}));
+}
+
+// random pop sequence matches std::sort, and top_k matches full sort on 100k items
+TEST(heap_randomized_and_topk_benchmark) {
+    std::mt19937 rng(42);
+    std::uniform_int_distribution<int> dist(-5000, 5000);
+
+    MinHeap<int> h;
+    std::vector<int> want;
+    want.reserve(1000);
+    for (int i = 0; i < 1000; ++i) {
+        const int v = dist(rng);
+        h.push(v);
+        want.push_back(v);
+    }
+    std::sort(want.begin(), want.end());
+
+    std::vector<int> got;
+    got.reserve(want.size());
+    while (!h.empty()) got.push_back(h.pop());
+    CHECK_EQ(got, want);
+
+    std::vector<int> big;
+    big.reserve(100000);
+    for (std::size_t i = 0; i < 100000; ++i) big.push_back(dist(rng));
+
+    const std::size_t k = 10;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::vector<int> tk_got = top_k(big, k);
+    const auto t1 = std::chrono::steady_clock::now();
+
+    std::vector<int> sorted = big;
+    const auto t2 = std::chrono::steady_clock::now();
+    std::sort(sorted.begin(), sorted.end(), std::greater<int>{});
+    sorted.resize(k);
+    const auto t3 = std::chrono::steady_clock::now();
+
+    CHECK_EQ(tk_got, sorted);
+
+    const double tk_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double sort_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+    std::cout << "heap top_k=" << tk_ms << " ms, sort=" << sort_ms << " ms\n";
+}
+
+// cap 0 stores nothing and never evicts; cap 1 updates same key and evicts on new key
+TEST(lru_capacity_zero_and_one) {
+    LruCache<std::string, int> c0(0);
+    c0.put("a", 1);
+    CHECK_EQ(c0.size(), std::size_t{0});
+    CHECK(!c0.contains("a"));
+    CHECK(c0.get("a") == nullptr);
+    CHECK_EQ(c0.keys_mru_to_lru(), (std::vector<std::string>{}));
+    CHECK_EQ(c0.stats().misses, std::size_t{1});
+    CHECK_EQ(c0.stats().evictions, std::size_t{0});
+
+    LruCache<std::string, int> c1(1);
+    c1.put("first", 10);
+    CHECK_EQ(c1.size(), std::size_t{1});
+    CHECK_EQ(c1.keys_mru_to_lru(), (std::vector<std::string>{"first"}));
+    CHECK_EQ(c1.stats().evictions, std::size_t{0});
+
+    const int* p1 = c1.get("first");
+    REQUIRE(p1 != nullptr);
+    CHECK_EQ(*p1, 10);
+    CHECK_EQ(c1.stats().hits, std::size_t{1});
+
+    c1.put("first", 20);   // overwrite in place without evicting
+    CHECK_EQ(c1.size(), std::size_t{1});
+    const int* p2 = c1.get("first");
+    REQUIRE(p2 != nullptr);
+    CHECK_EQ(*p2, 20);
+    CHECK_EQ(c1.stats().hits, std::size_t{2});
+    CHECK_EQ(c1.stats().evictions, std::size_t{0});
+
+    c1.put("second", 30);   // new key evicts "first"
+    CHECK_EQ(c1.size(), std::size_t{1});
+    CHECK(!c1.contains("first"));
+    CHECK(c1.contains("second"));
+    CHECK_EQ(c1.keys_mru_to_lru(), (std::vector<std::string>{"second"}));
+    CHECK(c1.get("first") == nullptr);
+    CHECK_EQ(c1.stats().misses, std::size_t{1});
+    CHECK_EQ(c1.stats().evictions, std::size_t{1});
+}
+
+// erase works on head, middle, and tail; clear() empties cache but keeps stats
+TEST(lru_erase_and_clear) {
+    LruCache<std::string, int> c(4);
+    c.put("k1", 1);
+    c.put("k2", 2);
+    c.put("k3", 3);
+    c.put("k4", 4);
+    CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{"k4", "k3", "k2", "k1"}));
+
+    CHECK(c.erase("k4"));   // head
+    CHECK(!c.contains("k4"));
+    CHECK_EQ(c.size(), std::size_t{3});
+    CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{"k3", "k2", "k1"}));
+
+    CHECK(c.erase("k2"));   // middle
+    CHECK(!c.contains("k2"));
+    CHECK_EQ(c.size(), std::size_t{2});
+    CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{"k3", "k1"}));
+
+    CHECK(c.erase("k1"));   // tail
+    CHECK(!c.contains("k1"));
+    CHECK_EQ(c.size(), std::size_t{1});
+    CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{"k3"}));
+
+    CHECK(!c.erase("nope"));
+    CHECK_EQ(c.size(), std::size_t{1});
+
+    const int* p = c.get("k3");
+    REQUIRE(p != nullptr);
+    CHECK_EQ(*p, 3);
+    CHECK(c.get("nope") == nullptr);
+
+    const std::size_t hits = c.stats().hits;
+    const std::size_t misses = c.stats().misses;
+    const std::size_t evicts = c.stats().evictions;
+
+    c.clear();
+    CHECK_EQ(c.size(), std::size_t{0});
+    CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{}));
+    CHECK_EQ(c.stats().hits, hits);
+    CHECK_EQ(c.stats().misses, misses);
+    CHECK_EQ(c.stats().evictions, evicts);
+
+    c.put("after_clear", 99);
+    CHECK_EQ(c.size(), std::size_t{1});
+    CHECK(c.contains("after_clear"));
+    CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{"after_clear"}));
+}
+
+// duplicate IDs return false, leaf and single child deletes work, in-order stays sorted
+TEST(bst_delete_leaf_one_child_and_duplicates) {
+    MemoryIndex t;
+    REQUIRE(t.insert(MemoryRecord{50, "r50"}));
+    REQUIRE(t.insert(MemoryRecord{30, "r30"}));
+    REQUIRE(t.insert(MemoryRecord{70, "r70"}));
+    REQUIRE(t.insert(MemoryRecord{20, "r20"}));
+    REQUIRE(t.insert(MemoryRecord{80, "r80"}));
+    REQUIRE(t.insert(MemoryRecord{90, "r90"}));
+    CHECK_EQ(t.size(), std::size_t{6});
+
+    CHECK(!t.insert(MemoryRecord{50, "dup"}));   // keep original record
+    CHECK_EQ(t.size(), std::size_t{6});
+    REQUIRE(t.find(50) != nullptr);
+    CHECK_EQ(t.find(50)->text, std::string("r50"));
+
+    CHECK(t.remove(20));   // leaf
+    CHECK(t.find(20) == nullptr);
+    CHECK_EQ(t.size(), std::size_t{5});
+
+    CHECK(t.remove(80));   // one child (90)
+    CHECK(t.find(80) == nullptr);
+    REQUIRE(t.find(90) != nullptr);
+    CHECK_EQ(t.size(), std::size_t{4});
+
+    CHECK(!t.remove(999));
+    CHECK_EQ(t.size(), std::size_t{4});
+
+    std::vector<std::uint64_t> ids;
+    t.for_each_in_order([&](const MemoryRecord& r) { ids.push_back(r.id); });
+    CHECK_EQ(ids, (std::vector<std::uint64_t>{30, 50, 70, 90}));
+}
+
+// sequential insert gives height 1000; shuffled insert gives lower height and faster lookups
+TEST(bst_height_and_lookup_benchmark) {
+    constexpr std::size_t n = 1000;
+    MemoryIndex seq;
+    for (std::uint64_t id = 1; id <= n; ++id) {
+        REQUIRE(seq.insert(MemoryRecord{id, "s" + std::to_string(id)}));
+    }
+    CHECK_EQ(seq.size(), n);
+    CHECK_EQ(seq.height(), n);
+
+    std::vector<std::uint64_t> ids(n);
+    std::iota(ids.begin(), ids.end(), 1);
+    std::mt19937 rng(123);
+    std::shuffle(ids.begin(), ids.end(), rng);
+
+    MemoryIndex rand_tree;
+    for (std::uint64_t id : ids) {
+        REQUIRE(rand_tree.insert(MemoryRecord{id, "r" + std::to_string(id)}));
+    }
+    CHECK_EQ(rand_tree.size(), n);
+
+    const std::size_t seq_h = seq.height();
+    const std::size_t rand_h = rand_tree.height();
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (std::uint64_t id = 1; id <= n; ++id) REQUIRE(seq.find(id) != nullptr);
+    const auto t1 = std::chrono::steady_clock::now();
+
+    const auto t2 = std::chrono::steady_clock::now();
+    for (std::uint64_t id = 1; id <= n; ++id) REQUIRE(rand_tree.find(id) != nullptr);
+    const auto t3 = std::chrono::steady_clock::now();
+
+    const double seq_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double rand_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+    std::cout << "bst seq_h=" << seq_h << " (" << seq_ms << " ms)"
+              << " rand_h=" << rand_h << " (" << rand_ms << " ms)\n";
+}
+
+// protected items (system, pinned, keep_recent) stay in order and set over_budget when needed
+TEST(ctx_protected_items_and_over_budget) {
+    std::vector<ContextItem> items{
+        {Role::System, 15, false},     // 0: protected system
+        {Role::User, 10, false},       // 1: droppable
+        {Role::Tool, 20, true},        // 2: protected pinned
+        {Role::Assistant, 12, false},  // 3: recent (keep_recent = 2)
+        {Role::User, 18, false}};      // 4: recent (keep_recent = 2)
+
+    ContextPlan ok_plan = select_context(items, 70, 2);
+    CHECK_EQ(ok_plan.keep, (std::vector<std::size_t>{0, 2, 3, 4}));
+    CHECK_EQ(ok_plan.total_tokens, std::size_t{65});
+    CHECK(!ok_plan.over_budget);
+
+    ContextPlan over_plan = select_context(items, 40, 2);
+    CHECK(over_plan.over_budget);
+    CHECK_EQ(over_plan.keep, (std::vector<std::size_t>{0, 2, 3, 4}));
+    CHECK_EQ(over_plan.total_tokens, std::size_t{65});
+}
+
+// allowlist, forbidden arg patterns, empty pattern entries, and ConfirmPolicy Ask/Allow
+TEST(pol_allowlist_pattern_and_confirm) {
+    AllowlistPolicy allow({"ls", "git"});
+    CommandRequest ok_req;
+    ok_req.program = "ls";
+    CHECK(allow.evaluate(ok_req).kind == Decision::Kind::Allow);
+
+    CommandRequest rm_req;
+    rm_req.program = "rm";
+    CHECK(allow.evaluate(rm_req).kind == Decision::Kind::Deny);
+
+    ArgumentPatternPolicy none({});
+    CommandRequest git_req;
+    git_req.program = "git";
+    git_req.args = {"status"};
+    CHECK(none.evaluate(git_req).kind == Decision::Kind::Allow);
+
+    ArgumentPatternPolicy bad({"", "--force", "rm -rf"});
+    CommandRequest force_req;
+    force_req.program = "git";
+    force_req.args = {"push", "--force"};
+    CHECK(bad.evaluate(force_req).kind == Decision::Kind::Deny);
+
+    CommandRequest rfrf_req;
+    rfrf_req.program = "bash";
+    rfrf_req.args = {"-c", "rm -rf /tmp/demo"};
+    CHECK(bad.evaluate(rfrf_req).kind == Decision::Kind::Deny);
+
+    CommandRequest echo_req;
+    echo_req.program = "echo";
+    echo_req.args = {"hi"};
+    CHECK(bad.evaluate(echo_req).kind == Decision::Kind::Allow);
+
+    ConfirmPolicy confirm({"rm", "sudo"});
+    CHECK(confirm.evaluate(rm_req).kind == Decision::Kind::Ask);
+    CHECK(confirm.evaluate(ok_req).kind == Decision::Kind::Allow);
+}
+
+// empty chain denies, null add fails, nested chains pass Ask/Deny, 0 rate limit denies
+TEST(pol_nested_chain_and_zero_rate_limit) {
+    CommandRequest req;
+    req.program = "git";
+    req.args = {"status"};
+
+    PolicyChain empty;
+    CHECK_EQ(empty.size(), std::size_t{0});
+    CHECK(empty.evaluate(req).kind == Decision::Kind::Deny);
+
+    CHECK(!empty.add(nullptr));
+    CHECK_EQ(empty.size(), std::size_t{0});
+
+    PolicyChain inner_ask;
+    REQUIRE(inner_ask.add(std::make_unique<FixedPolicy>(Decision::Kind::Ask, "inner_ask")));
+
+    PolicyChain outer_ask;
+    REQUIRE(outer_ask.add(std::make_unique<FixedPolicy>(Decision::Kind::Allow, "ok")));
+    REQUIRE(outer_ask.add(std::make_unique<PolicyChain>(std::move(inner_ask))));
+
+    Decision d_ask = outer_ask.evaluate(req);
+    CHECK(d_ask.kind == Decision::Kind::Ask);
+    CHECK_EQ(d_ask.policy, std::string("inner_ask"));
+
+    PolicyChain inner_deny;
+    REQUIRE(inner_deny.add(std::make_unique<FixedPolicy>(Decision::Kind::Deny, "inner_deny")));
+
+    PolicyChain outer_deny;
+    REQUIRE(outer_deny.add(std::make_unique<FixedPolicy>(Decision::Kind::Ask, "first_ask")));
+    REQUIRE(outer_deny.add(std::make_unique<PolicyChain>(std::move(inner_deny))));
+
+    Decision d_deny = outer_deny.evaluate(req);
+    CHECK(d_deny.kind == Decision::Kind::Deny);
+    CHECK_EQ(d_deny.policy, std::string("inner_deny"));
+
+    ManualClock clk(200);
+    RateLimitPolicy zero(0, 10.0, clk);
+    CHECK(zero.evaluate(req).kind == Decision::Kind::Deny);
+    clk.advance(5);
+    CHECK(zero.evaluate(req).kind == Decision::Kind::Deny);
+    CHECK_EQ(zero.tracked(), std::size_t{0});
+}
+
+// checks unknown root, missing dep, self loop, and 3 node cycle error strings
+TEST(graph_missing_self_loop_and_three_node_cycle) {
+    {
+        DepGraph g;
+        REQUIRE(g.add_node("a"));
+        std::vector<std::string> order;
+        std::string err;
+        CHECK(!g.order_from("missing", &order, &err));
+        CHECK_EQ(err, std::string("unknown: missing"));
+    }
+
+    {
+        DepGraph g;
+        REQUIRE(g.add_node("a"));
+        REQUIRE(g.add_edge("a", "b"));
+        std::vector<std::string> order;
+        std::string err;
+        CHECK(!g.order_from("a", &order, &err));
+        CHECK_EQ(err, std::string("missing: b (required by a)"));
+    }
+
+    {
+        DepGraph g;
+        REQUIRE(g.add_node("x"));
+        REQUIRE(g.add_edge("x", "x"));
+        std::vector<std::string> order;
+        std::string err;
+        CHECK(!g.order_from("x", &order, &err));
+        CHECK_EQ(err, std::string("cycle: x -> x"));
+    }
+
+    {
+        DepGraph g;
+        for (const char* n : {"a", "b", "c"}) REQUIRE(g.add_node(n));
+        REQUIRE(g.add_edge("a", "b"));
+        REQUIRE(g.add_edge("b", "c"));
+        REQUIRE(g.add_edge("c", "a"));
+        std::vector<std::string> order;
+        std::string err;
+        CHECK(!g.order_from("a", &order, &err));
+        CHECK_EQ(err, std::string("cycle: a -> b -> c -> a"));
+    }
+}
+
+// BFS dependents checks level order, alphabetical ties, cycles, and missing start skill
+TEST(graph_dependents_bfs_order) {
+    DepGraph g;
+    for (const char* n : {"a", "b", "c", "d", "e", "f"}) REQUIRE(g.add_node(n));
+
+    REQUIRE(g.add_edge("e", "d"));   // dist 1 from d
+    REQUIRE(g.add_edge("b", "d"));   // dist 1 from d
+
+    REQUIRE(g.add_edge("c", "b"));   // dist 2 from d
+    REQUIRE(g.add_edge("a", "e"));   // dist 2 from d
+    REQUIRE(g.add_edge("a", "b"));
+
+    REQUIRE(g.add_edge("f", "c"));   // dist 3 from d, plus cycle b -> f -> c -> b
+    REQUIRE(g.add_edge("b", "f"));
+
+    const std::vector<std::string> deps = g.dependents("d");
+    CHECK_EQ(deps, (std::vector<std::string>{"b", "e", "a", "c", "f"}));
+
+    for (const std::string& item : deps) CHECK(item != "d");
+
+    DepGraph missing_target_graph;
+    REQUIRE(missing_target_graph.add_node("top"));
+    REQUIRE(missing_target_graph.add_node("mid"));
+    REQUIRE(missing_target_graph.add_edge("mid", "unregistered_dep"));
+    REQUIRE(missing_target_graph.add_edge("top", "mid"));
+    CHECK_EQ(missing_target_graph.dependents("unregistered_dep"),
+             (std::vector<std::string>{"mid", "top"}));
+}
+
+// postings deduplicate per doc, ties break by smaller id, and search matches linear_search
+TEST(index_postings_ranking_and_benchmark) {
+    SkillIndex ix;
+    ix.add(2, "alpha beta alpha gamma");
+    ix.add(5, "beta delta beta");
+    ix.add(9, "alpha delta epsilon");
+
+    const std::vector<std::size_t>* alpha_posts = ix.postings("alpha");
+    REQUIRE(alpha_posts != nullptr);
+    CHECK_EQ(*alpha_posts, (std::vector<std::size_t>{2, 9}));
+
+    const std::vector<std::size_t>* beta_posts = ix.postings("beta");
+    REQUIRE(beta_posts != nullptr);
+    CHECK_EQ(*beta_posts, (std::vector<std::size_t>{2, 5}));
+
+    CHECK_EQ(ix.word_count(), std::size_t{5});
+
+    CHECK_EQ(ix.search("", 5), (std::vector<std::size_t>{}));
+    CHECK_EQ(ix.search("nonexistent_word", 5), (std::vector<std::size_t>{}));
+    CHECK_EQ(ix.search("alpha beta", 0), (std::vector<std::size_t>{}));
+
+    CHECK_EQ(ix.search("alpha beta", 5), (std::vector<std::size_t>{2, 5, 9}));
+
+    for (std::size_t n_docs : {std::size_t{100}, std::size_t{1000}, std::size_t{5000}}) {
+        SkillIndex bench_ix;
+        std::vector<std::string> docs;
+        docs.reserve(n_docs);
+
+        for (std::size_t i = 0; i < n_docs; ++i) {
+            std::string text = "common_doc";
+            if (i % 2 == 0) text += " parser token";
+            if (i % 3 == 0) text += " graph cache";
+            if (i % 5 == 0) text += " parser graph";
+            bench_ix.add(i, text);
+            docs.push_back(text);
+        }
+
+        const std::string query = "parser graph cache";
+        const std::size_t top_n = 5;
+        const std::size_t repetitions = 100;
+
+        std::vector<std::size_t> ix_ids;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (std::size_t r = 0; r < repetitions; ++r) {
+            ix_ids = bench_ix.search(query, top_n);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+
+        std::vector<std::size_t> lin_ids;
+        const auto t2 = std::chrono::steady_clock::now();
+        for (std::size_t r = 0; r < repetitions; ++r) {
+            lin_ids = linear_search(docs, query, top_n);
+        }
+        const auto t3 = std::chrono::steady_clock::now();
+
+        CHECK_EQ(ix_ids, lin_ids);
+
+        const double ix_ms =
+            std::chrono::duration<double, std::milli>(t1 - t0).count() / repetitions;
+        const double lin_ms =
+            std::chrono::duration<double, std::milli>(t3 - t2).count() / repetitions;
+        std::cout << "index n=" << n_docs
+                  << " search=" << ix_ms << " ms"
+                  << " linear=" << lin_ms << " ms\n";
+    }
+}
 
 int main(int argc, char** argv) { return mt::run_all(argc, argv); }

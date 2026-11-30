@@ -8,6 +8,7 @@ AllowlistPolicy::AllowlistPolicy(const std::vector<std::string>& programs)
     : programs_(programs.begin(), programs.end()) {}
 
 Decision AllowlistPolicy::evaluate(const CommandRequest& req) {
+    // Only allow programs explicitly present in the set, and deny everything else.
     if (programs_.find(req.program) != programs_.end()) {
         return Decision::allow("program is on allowlist", name());
     }
@@ -18,6 +19,7 @@ ArgumentPatternPolicy::ArgumentPatternPolicy(std::vector<std::string> patterns)
     : patterns_(std::move(patterns)) {}
 
 Decision ArgumentPatternPolicy::evaluate(const CommandRequest& req) {
+    // Scan the full command line for any non empty forbidden substring.
     const std::string line = req.command_line();
     for (const std::string& pattern : patterns_) {
         if (pattern.empty()) {
@@ -34,6 +36,7 @@ ConfirmPolicy::ConfirmPolicy(const std::vector<std::string>& programs)
     : programs_(programs.begin(), programs.end()) {}
 
 Decision ConfirmPolicy::evaluate(const CommandRequest& req) {
+    // Prompt for confirmation when the requested program is configured for review.
     if (programs_.find(req.program) != programs_.end()) {
         return Decision::ask("'" + req.program + "' requires confirmation", name());
     }
@@ -47,6 +50,7 @@ Decision RateLimitPolicy::evaluate(const CommandRequest& req) {
     (void)req;
     const double now = clock_.now_seconds();
 
+    // Evict timestamps outside the active sliding window before checking capacity.
     while (!times_.empty() && (now - times_.front()) >= window_) {
         times_.pop();
     }
